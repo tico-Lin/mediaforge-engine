@@ -1,0 +1,59 @@
+name: Bug Report
+description: 回報錯誤或異常行為
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感謝回報，請盡量提供可重現資訊。
+
+  - type: input
+    id: summary
+    attributes:
+      label: 問題摘要
+      placeholder: 例：批次轉檔第 2 個檔案卡住
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: 重現步驟
+      placeholder: |
+        1. 開啟程式
+        2. 加入某檔案
+        3. 點擊開始
+        4. 發生錯誤
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: 預期行為
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: 實際行為
+    validations:
+      required: true
+
+  - type: textarea
+    id: env
+    attributes:
+      label: 環境資訊
+      placeholder: |
+        OS:
+        Python:
+        FFmpeg version:
+        GPU codec:
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 日誌/錯誤輸出
+      render: shell
