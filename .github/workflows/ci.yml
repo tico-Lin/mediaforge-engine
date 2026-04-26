@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+    branches: ["main", "master"]
+  pull_request:
+    branches: ["main", "master"]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install FFmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+
+      - name: Compile check
+        run: python -m compileall .
+
+      - name: Smoke test - output naming
+        run: python smoke_output_naming.py
+
+      - name: Smoke test - regression suite
+        run: python smoke_regression_suite.py
+
+      - name: Smoke test - e2e
+        run: python smoke_engine_e2e.py
