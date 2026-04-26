@@ -2,7 +2,6 @@
 import logging
 import os
 import re
-import shlex
 import subprocess
 import time
 
@@ -15,7 +14,13 @@ from .constants import (
     State,
     VCODEC_MAP,
 )
-from .process_utils import popen_process, run_process
+from .process_utils import (
+    CLIValidationError,
+    parse_cli_args,
+    popen_process,
+    run_process,
+    terminate_process_tree,
+)
 
 
 class FFmpegEngine:
@@ -35,6 +40,21 @@ class FFmpegEngine:
         self.retry_count    = retry_count
         self.ai_outputs     = []
         self._cached_source_input = ""
+        self._live_processes = set()
+
+    def _track_process(self, proc):
+        self.process = proc
+        self._live_processes.add(proc)
+
+    def _untrack_process(self, proc):
+        self._live_processes.discard(proc)
+        if self.process is proc:
+            self.process = None
+
+    def terminate_running_processes(self):
+        for proc in list(self._live_processes):
+            terminate_process_tree(proc)
+            self._untrack_process(proc)
 
     # ------------------------------------------------------------------
     # Duration — use ffprobe (reliable, no side-effects)
@@ -71,6 +91,7 @@ class FFmpegEngine:
             cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
             encoding="utf-8", errors="ignore"
         )
+        self._track_process(proc)
 
         stderr_stream = proc.stderr
         if stderr_stream is None:
@@ -81,7 +102,8 @@ class FFmpegEngine:
 
         for line in stderr_stream:
             if self.is_cancelled:
-                proc.terminate()
+                terminate_process_tree(proc)
+                self._untrack_process(proc)
                 return None
             stderr_lines.append(line)
             m = time_re.search(line)
@@ -91,6 +113,7 @@ class FFmpegEngine:
                 pct = min(30, int(t / total_duration * 30))
                 self.progress_queue.put((self.task_id, "PROCESSING", self.config.get("msg_pass1_progress", "Pass 1... {pct}%").format(pct=pct), pct))
         proc.wait()
+        self._untrack_process(proc)
 
         # loudnorm JSON is printed near the end of stderr — find the JSON block
         full_stderr = "".join(stderr_lines)
@@ -111,23 +134,29 @@ class FFmpegEngine:
                 pass
         return "loudnorm=I=-16:TP=-1.5:LRA=11"
 
-    def _format_external_cmd(self, template, input_path, output_path, scale, factor):
-        return template.format(
-            input=input_path,
-            output=output_path,
-            scale=scale,
-            factor=factor,
-            models=self.config.get("ai_models_dir", ""),
-        )
+    def _build_external_stage_args(self, template, input_path, output_path, scale, factor):
+        raw_tokens = parse_cli_args(template, allow_options_only=False)
+        replacements = {
+            "{input}": input_path,
+            "{output}": output_path,
+            "{scale}": str(scale),
+            "{factor}": str(factor),
+            "{models}": self.config.get("ai_models_dir", ""),
+        }
+        mapped = []
+        for token in raw_tokens:
+            value = token
+            for key, replacement in replacements.items():
+                value = value.replace(key, replacement)
+            mapped.append(value)
+        return mapped
 
     def _run_external_stage(self, stage_name, template, input_path, output_path, scale, factor):
         if not template.strip():
             return False
-        cmd_str = self._format_external_cmd(template, input_path, output_path, scale, factor)
-        split_posix = os.name != "nt"
         try:
-            args = shlex.split(cmd_str, posix=split_posix)
-        except ValueError:
+            args = self._build_external_stage_args(template, input_path, output_path, scale, factor)
+        except CLIValidationError:
             hint = self.config.get("msg_ai_cmd_parse_error", "AI command parse error")
             self.progress_queue.put((self.task_id, State.ERROR, f"{stage_name}: {hint}", 0))
             return False
@@ -141,7 +170,7 @@ class FFmpegEngine:
             encoding="utf-8",
             errors="ignore",
         )
-        self.process = proc
+        self._track_process(proc)
         stderr = ""
         started_at = time.monotonic()
         last_pct = -1
@@ -161,16 +190,11 @@ class FFmpegEngine:
                         pct,
                     ))
                 if self.is_cancelled:
-                    try:
-                        proc.terminate()
-                        proc.wait(timeout=3)
-                    except Exception:
-                        try:
-                            proc.kill()
-                        except Exception:
-                            pass
+                    terminate_process_tree(proc)
+                    self._untrack_process(proc)
                     return False
                 time.sleep(0.05)
+        self._untrack_process(proc)
         if self.is_cancelled:
             return False
         if proc.returncode != 0:
@@ -338,9 +362,10 @@ class FFmpegEngine:
                 pre_cli = self.config.get("cli_pre_input", "").strip()
                 if pre_cli:
                     try:
-                        command.extend(shlex.split(pre_cli))
-                    except ValueError:
-                        pass
+                        command.extend(parse_cli_args(pre_cli, allow_options_only=True))
+                    except CLIValidationError as exc:
+                        self.progress_queue.put((self.task_id, State.ERROR, f"Pre-CLI invalid: {exc}", 0))
+                        return
 
                 v_codec_name = self._resolve_vcodec()
                 if v_codec_name in NVENC_CODECS:
@@ -518,13 +543,14 @@ class FFmpegEngine:
                 post_cli = self.config.get("cli_post_input", "").strip()
                 if post_cli:
                     try:
-                        command.extend(shlex.split(post_cli))
-                    except ValueError:
-                        pass
+                        command.extend(parse_cli_args(post_cli, allow_options_only=True))
+                    except CLIValidationError as exc:
+                        self.progress_queue.put((self.task_id, State.ERROR, f"Post-CLI invalid: {exc}", 0))
+                        return
 
                 command.append(self.output_path)
 
-                self.process = popen_process(
+                proc = popen_process(
                     command,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.PIPE,
@@ -534,10 +560,12 @@ class FFmpegEngine:
                     bufsize=1,
                     universal_newlines=True,
                 )
+                self._track_process(proc)
 
-                stderr_stream = self.process.stderr
+                stderr_stream = proc.stderr
                 if stderr_stream is None:
                     self.progress_queue.put((self.task_id, State.ERROR, self.config.get("msg_failed_generic", "FAILED"), 0))
+                    self._untrack_process(proc)
                     return
 
                 time_re = re.compile(r"time=(\d{2}):(\d{2}):(\d{2}\.\d{2})")
@@ -546,7 +574,8 @@ class FFmpegEngine:
 
                 for line in stderr_stream:
                     if self.is_cancelled:
-                        self.process.terminate()
+                        terminate_process_tree(proc)
+                        self._untrack_process(proc)
                         self.progress_queue.put((self.task_id, State.CANCELLED, self.config.get("msg_stopped", "Stopped"), 0))
                         return
 
@@ -570,8 +599,9 @@ class FFmpegEngine:
                         except ValueError:
                             pass
 
-                self.process.wait()
-                rc = self.process.returncode
+                proc.wait()
+                rc = proc.returncode
+                self._untrack_process(proc)
 
                 if rc == 0:
                     self.progress_queue.put((self.task_id, State.DONE, "DONE", 100))
@@ -597,6 +627,7 @@ class FFmpegEngine:
         except Exception as exc:
             self.progress_queue.put((self.task_id, State.ERROR, str(exc), 0))
         finally:
+            self.terminate_running_processes()
             self._cleanup_ai_outputs()
 
     # ------------------------------------------------------------------

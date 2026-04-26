@@ -32,10 +32,13 @@ from .constants import (
     WORKFLOW_MODES,
     WORKFLOW_PRESETS,
 )
+from .controller import DirectoryWatchdog, ProcessingController
+from .core_engine import CorePipelineEngine
 from .engine import FFmpegEngine
 from .i18n import LANG_DICT
 from .process_utils import detect_ffmpeg_capabilities, run_process
 from .tooltip import HoverTooltip
+from .ui_bridge import get_bridge, init_bridge
 
 
 class MediaEngineProUI:
@@ -58,19 +61,33 @@ class MediaEngineProUI:
 
         self.tasks          = {}
         self.task_counter   = 0
-        self._workers_lock  = threading.Lock()   # protects active_workers
-        self.active_workers = 0
-        self.max_workers    = os.cpu_count() or 4
         self.queue          = queue.Queue()
         self.is_running     = False
         self.is_watching    = False
-        self.watch_path     = ""
-        self.watched_files  = {}
         self.reserved_outputs = set()
+        self.processing_controller = ProcessingController(
+            tasks=self.tasks,
+            event_queue=self.queue,
+            build_output_path=self._build_output_path,
+            create_engine=self._create_engine,
+        )
+        self.watchdog = DirectoryWatchdog(enqueue_event=self.queue.put)
         self.speed_history  = [0.0] * 60
         self.hw_caps        = detect_ffmpeg_capabilities()
         self.available_vcodecs = self._get_available_vcodecs()
         self.hw_assessment_text = ""
+        self.using_core = False
+        self.core_requested = False
+        self.core_bridge = None
+
+        use_core = os.getenv("MEDIAFORGE_USE_CORE", "false").strip().lower() == "true"
+        self.core_requested = use_core
+        core_bin = os.getenv("MEDIAFORGE_CORE_BIN", "").strip()
+        if use_core:
+            core_path = core_bin if core_bin and os.path.exists(core_bin) else None
+            if init_bridge(use_core=True, core_binary=core_path):
+                self.using_core = True
+                self.core_bridge = get_bridge()
 
         self.env_ok = self.check_environment()
 
@@ -1233,8 +1250,43 @@ class MediaEngineProUI:
             "no_selection": "請先選擇要移除的項目。" if zh else "Select items to remove first.",
             "confirm_clear": "確定要清空整個佇列嗎？" if zh else "Clear the whole queue?",
             "confirm_stop": "確定要停止所有進行中的工作嗎？" if zh else "Stop all running jobs now?",
+            "core_on": "Core 已啟用" if zh else "Core enabled",
+            "core_off": "Core 關閉" if zh else "Core off",
+            "core_fallback": "Core fallback" if zh else "Core fallback",
+            "core_job_none": "目前 job_id: -" if zh else "Current job_id: -",
+            "core_job_prefix": "目前 job_id" if zh else "Current job_id",
         }
         return table[key]
+
+    def _resolve_core_badge_state(self):
+        if self.using_core and self.core_bridge and self.core_bridge.is_core_available:
+            return self._ux_text("core_on"), "#2E7D32", "#FFFFFF"
+        if self.core_requested:
+            return self._ux_text("core_fallback"), "#EF6C00", "#FFFFFF"
+        return self._ux_text("core_off"), "#616161", "#FFFFFF"
+
+    def _get_current_core_job_id(self):
+        for task in self.tasks.values():
+            if task.get("status") != State.PROCESSING:
+                continue
+            engine = task.get("engine")
+            if engine is None:
+                continue
+            core_job_id = getattr(engine, "core_job_id", None)
+            if core_job_id:
+                return core_job_id
+        return None
+
+    def _refresh_core_status_ui(self):
+        if not hasattr(self, "lbl_core_badge") or not hasattr(self, "lbl_core_job_id"):
+            return
+        text, bg, fg = self._resolve_core_badge_state()
+        self.lbl_core_badge.config(text=text, bg=bg, fg=fg)
+        current_job_id = self._get_current_core_job_id()
+        if current_job_id:
+            self.lbl_core_job_id.config(text=f"{self._ux_text('core_job_prefix')}: {current_job_id}")
+        else:
+            self.lbl_core_job_id.config(text=self._ux_text("core_job_none"))
 
     # ---- Left panel: queue tree + speed graph ----
     def setup_left_panel(self, parent):
@@ -1335,8 +1387,24 @@ class MediaEngineProUI:
         )
         self.btn_stop_ui.pack(side=tk.LEFT, fill=tk.X, expand=True)
 
+        core_row = ttk.Frame(parent)
+        core_row.pack(fill=tk.X, pady=(4, 0))
+        self.lbl_core_badge = tk.Label(
+            core_row,
+            text="",
+            font=("Segoe UI", 9, "bold"),
+            padx=8,
+            pady=3,
+            bd=0,
+            relief=tk.FLAT,
+        )
+        self.lbl_core_badge.pack(side=tk.LEFT)
+        self.lbl_core_job_id = ttk.Label(core_row, text="", anchor=tk.W)
+        self.lbl_core_job_id.pack(side=tk.LEFT, padx=(8, 0), fill=tk.X, expand=True)
+
         self.lbl_status = ttk.Label(parent, text="", anchor=tk.W)
         self.lbl_status.pack(fill=tk.X, pady=(4, 0))
+        self._refresh_core_status_ui()
 
         # Trace format changes
         self.var_format.trace_add("write", self.on_format_change)
@@ -1822,7 +1890,7 @@ class MediaEngineProUI:
 
     def apply_global_settings(self):
         self._capture_snapshot()
-        self.max_workers = int(self.var_limit_workers.get())
+        self.processing_controller.max_workers = int(self.var_limit_workers.get())
         self.var_workers.set(min(int(self.var_workers.get()), int(self.var_limit_workers.get())))
         self.lbl_w_disp.config(text=f"{self.var_workers.get()} {self.t('lbl_workers_unit')}")
         self.lbl_status.config(text=self.t("msg_settings_applied"))
@@ -2205,54 +2273,15 @@ class MediaEngineProUI:
             self.var_watch_path.set(d)
 
     def toggle_watch(self):
-        if not self.is_watching:
-            p = self.var_watch_path.get()
-            if not p or not os.path.isdir(p):
+        if not self.watchdog.is_watching:
+            if not self.watchdog.start(self.var_watch_path.get()):
                 return
             self.is_watching = True
-            self.watch_path  = p
-            self.watched_files.clear()
             self.btn_watch.config(text=self.t("btn_daemon_stop"), bg="#E53935")
-            threading.Thread(target=self.daemon_worker, daemon=True).start()
         else:
+            self.watchdog.stop()
             self.is_watching = False
             self.btn_watch.config(text=self.t("btn_daemon_start"), bg="#4CAF50")
-
-    def daemon_worker(self):
-        valid_exts = {".mp4",".mkv",".webm",".avi",".mov",".flv",
-                      ".mp3",".aac",".flac",".wav",".ogg",".m4a",".opus"}
-        while self.is_watching:
-            try:
-                current = {}
-                for nf in os.listdir(self.watch_path):
-                    if os.path.splitext(nf)[1].lower() not in valid_exts:
-                        continue
-                    fpath = os.path.join(self.watch_path, nf)
-                    try:
-                        stat = os.stat(fpath)
-                    except OSError:
-                        continue
-                    current[nf] = (stat.st_mtime_ns, stat.st_size)
-                    if self.watched_files.get(nf) == current[nf]:
-                        continue
-
-                    sz1 = stat.st_size
-                    time.sleep(1.0)
-                    try:
-                        stat2 = os.stat(fpath)
-                    except OSError:
-                        continue
-                    sz2 = stat2.st_size
-                    if sz1 == sz2 > 0:
-                        self.watched_files[nf] = (stat2.st_mtime_ns, stat2.st_size)
-                        self.queue.put(("DAEMON", "NEW_FILE", fpath, 0))
-
-                removed = set(self.watched_files) - set(current)
-                for name in removed:
-                    self.watched_files.pop(name, None)
-            except OSError:
-                pass
-            time.sleep(3)
 
     # ------------------------------------------------------------------
     # ffprobe
@@ -2313,7 +2342,7 @@ class MediaEngineProUI:
         self.tree.see(tid)
         self._update_queue_summary()
         threading.Thread(target=self.probe_media_info, args=(tid, filepath), daemon=True).start()
-        if not self.is_running and self.is_watching:
+        if not self.processing_controller.is_running and self.watchdog.is_watching:
             self.start_processing()
 
     def add_files(self):
@@ -2375,6 +2404,11 @@ class MediaEngineProUI:
         self.reserved_outputs.add(candidate)
         return candidate
 
+    def _create_engine(self, task_id, input_path, output_path, cfg):
+        if self.using_core and self.core_bridge and self.core_bridge.is_core_available:
+            return CorePipelineEngine(task_id, input_path, output_path, cfg, self.queue, self.core_bridge)
+        return FFmpegEngine(task_id, input_path, output_path, cfg, self.queue)
+
     def start_processing(self):
         if not self.validate_ai_preflight():
             messagebox.showerror(self.t("dlg_error"), self.t("msg_ai_preflight_fail").format(reason="configuration"))
@@ -2389,153 +2423,118 @@ class MediaEngineProUI:
         self.is_running = True
         self.btn_start.config(state=tk.DISABLED, text=self.t("status_render"))
         self.btn_stop_ui.config(state=tk.NORMAL)
-        self.max_workers     = min(int(self.var_workers.get()), int(self.var_limit_workers.get()))
-        self.config_snapshot = self.get_current_config()
+        max_workers = min(int(self.var_workers.get()), int(self.var_limit_workers.get()))
+        config_snapshot = self.get_current_config()
         self.reserved_outputs.clear()
         self._update_queue_summary()
-        threading.Thread(target=self.task_scheduler, args=(pending,), daemon=True).start()
+        started = self.processing_controller.start(
+            pending_ids=pending,
+            config_snapshot=config_snapshot,
+            max_workers=max_workers,
+        )
+        if not started:
+            self.is_running = False
+            self.btn_start.config(state=tk.NORMAL, text=self.t("btn_start"))
+            self.btn_stop_ui.config(state=tk.DISABLED)
 
     def stop_processing(self):
         """Cancel all running engines."""
-        if not self.is_running:
+        if not self.processing_controller.is_running:
             return
         if not messagebox.askyesno(self.t("dlg_warning"), self._ux_text("confirm_stop")):
             return
-        for data in self.tasks.values():
-            eng = data.get("engine")
-            if eng:
-                eng.is_cancelled = True
-                proc = eng.process
-                if proc and proc.poll() is None:
-                    try:
-                        proc.terminate()
-                        proc.wait(timeout=2)
-                    except Exception:
-                        try:
-                            proc.kill()
-                        except Exception:
-                            pass
+        self.processing_controller.stop()
+        self.processing_controller.stop_all_running()
         self.is_running = False
         self.lbl_context_warn.config(text=self.t("msg_stop_all"), foreground="#FFCA28")
         self.btn_start.config(state=tk.NORMAL, text=self.t("btn_start"))
         self.btn_stop_ui.config(state=tk.DISABLED)
         self._update_queue_summary()
 
-    def task_scheduler(self, pending_ids):
-        for tid in pending_ids:
-            if not self.is_running:
-                return
-            if self.tasks[tid]["status"] not in IDLE_STATES:
-                continue
-
-            # Thread-safe wait for a free worker slot
-            while True:
-                if not self.is_running:
-                    return
-                with self._workers_lock:
-                    if self.active_workers < self.max_workers:
-                        self.active_workers += 1
-                        break
-                time.sleep(0.25)
-
-            self.tasks[tid]["status"] = State.PROCESSING
-            cfg = dict(self.config_snapshot)
-            cfg.update(self.tasks[tid].get("llm_override", {}))
-
-            out_path = self._build_output_path(self.tasks[tid]["path"], cfg)
-            self.tasks[tid]["output_path"] = out_path
-            engine   = FFmpegEngine(tid, self.tasks[tid]["path"], out_path, cfg, self.queue)
-            self.tasks[tid]["engine"] = engine
-            threading.Thread(target=engine.run, daemon=True).start()
-
     # ------------------------------------------------------------------
     # Queue consumer (runs on the GUI thread via after())
     # ------------------------------------------------------------------
     def check_queue(self):
-        try:
-            while True:
-                tid, code, msg, progress = self.queue.get_nowait()
+        for tid, code, msg, progress in self.processing_controller.drain_queue():
 
-                if tid == "DAEMON":
-                    if code == "NEW_FILE":
-                        self.add_single_file(msg)
-                    continue
+            if tid == "DAEMON":
+                if code == "NEW_FILE":
+                    self.add_single_file(msg)
+                continue
 
-                if tid not in self.tree.get_children():
-                    continue       # item was removed while processing
+            if tid not in self.tree.get_children():
+                continue       # item was removed while processing
 
-                cur = [str(v) for v in self.tree.item(tid, "values")]
+            cur = [str(v) for v in self.tree.item(tid, "values")]
 
-                if code == "PROBE_DONE":
-                    cur[2] = msg
+            if code == "PROBE_DONE":
+                cur[2] = msg
 
-                elif code == "SPEED":
-                    self.update_graph(msg)
+            elif code == "SPEED":
+                self.update_graph(msg)
 
-                elif code == State.FALLBACK:
-                    self.lbl_context_warn.config(
-                        text=self.t("msg_fallback"), foreground="#E53935"
+            elif code == State.FALLBACK:
+                self.lbl_context_warn.config(
+                    text=self.t("msg_fallback"), foreground="#E53935"
+                )
+                cur[3] = self.t("msg_fallback_cpu")
+
+            else:
+                # Map internal codes → i18n display text
+                if code == State.DONE:
+                    cur[3] = self.t("status_done")
+                    cur[4] = "100%"
+                elif code == State.ERROR:
+                    cur[3] = self.t("status_fail")
+                    cur[4] = self.t("msg_error_short")
+                    self.lbl_context_warn.config(text=str(msg), foreground="#E53935")
+                elif code == State.CANCELLED:
+                    cur[3] = self.t("msg_cancelled")
+                    cur[4] = "—"
+                else:  # PROCESSING
+                    if progress > 0:
+                        filled  = int(progress / 10)
+                        cur[3]  = "█" * filled + "░" * (10 - filled)
+                        cur[4]  = f"{progress}%"
+                    else:
+                        cur[3] = msg
+
+                if code in (State.DONE, State.ERROR, State.CANCELLED):
+                    out_path = self.tasks[tid].get("output_path")
+                    if out_path:
+                        self.reserved_outputs.discard(out_path)
+                    self.processing_controller.release_worker()
+                    self.tasks[tid]["status"] = code
+
+                    remaining_active = sum(
+                        1 for d in self.tasks.values()
+                        if d["status"] in (State.PROCESSING, State.WAIT)
                     )
-                    cur[3] = self.t("msg_fallback_cpu")
+                    if remaining_active == 0:
+                        self.processing_controller.mark_idle()
+                        self.is_running = False
+                        self.btn_start.config(state=tk.NORMAL, text=self.t("btn_start"))
+                        self.btn_stop_ui.config(state=tk.DISABLED)
+                        self.speed_history = [0.0] * 60
+                        self.draw_graph()
+                        if not self.watchdog.is_watching:
+                            statuses = [d.get("status") for d in self.tasks.values()]
+                            has_error = any(s == State.ERROR for s in statuses)
+                            has_cancel = any(s == State.CANCELLED for s in statuses)
+                            all_done = bool(statuses) and all(s == State.DONE for s in statuses)
+                            if all_done:
+                                messagebox.showinfo(self.t("dlg_done"), self.t("msg_all_done"))
+                            elif has_error:
+                                messagebox.showwarning(self.t("dlg_warning"), self.t("msg_done_with_issues"))
+                            elif has_cancel:
+                                messagebox.showinfo(self.t("dlg_info"), self.t("msg_done_cancelled"))
+                        self.on_format_change()
 
-                else:
-                    # Map internal codes → i18n display text
-                    if code == State.DONE:
-                        cur[3] = self.t("status_done")
-                        cur[4] = "100%"
-                    elif code == State.ERROR:
-                        cur[3] = self.t("status_fail")
-                        cur[4] = self.t("msg_error_short")
-                        self.lbl_context_warn.config(text=str(msg), foreground="#E53935")
-                    elif code == State.CANCELLED:
-                        cur[3] = self.t("msg_cancelled")
-                        cur[4] = "—"
-                    else:  # PROCESSING
-                        if progress > 0:
-                            filled  = int(progress / 10)
-                            cur[3]  = "█" * filled + "░" * (10 - filled)
-                            cur[4]  = f"{progress}%"
-                        else:
-                            cur[3] = msg
+            self.tree.item(tid, values=cur)
+            self._update_queue_summary()
 
-                    if code in (State.DONE, State.ERROR, State.CANCELLED):
-                        out_path = self.tasks[tid].get("output_path")
-                        if out_path:
-                            self.reserved_outputs.discard(out_path)
-                        with self._workers_lock:
-                            self.active_workers = max(0, self.active_workers - 1)
-                        self.tasks[tid]["status"] = code
-
-                        remaining_active = sum(
-                            1 for d in self.tasks.values()
-                            if d["status"] in (State.PROCESSING, State.WAIT)
-                        )
-                        if remaining_active == 0:
-                            self.is_running = False
-                            self.btn_start.config(state=tk.NORMAL, text=self.t("btn_start"))
-                            self.btn_stop_ui.config(state=tk.DISABLED)
-                            self.speed_history = [0.0] * 60
-                            self.draw_graph()
-                            if not self.is_watching:
-                                statuses = [d.get("status") for d in self.tasks.values()]
-                                has_error = any(s == State.ERROR for s in statuses)
-                                has_cancel = any(s == State.CANCELLED for s in statuses)
-                                all_done = bool(statuses) and all(s == State.DONE for s in statuses)
-                                if all_done:
-                                    messagebox.showinfo(self.t("dlg_done"), self.t("msg_all_done"))
-                                elif has_error:
-                                    messagebox.showwarning(self.t("dlg_warning"), self.t("msg_done_with_issues"))
-                                elif has_cancel:
-                                    messagebox.showinfo(self.t("dlg_info"), self.t("msg_done_cancelled"))
-                            self.on_format_change()
-
-                self.tree.item(tid, values=cur)
-                self._update_queue_summary()
-
-        except queue.Empty:
-            pass
-        finally:
-            self.root.after(80, self.check_queue)
+        self._refresh_core_status_ui()
+        self.root.after(80, self.check_queue)
 
     # ------------------------------------------------------------------
     # Speed graph

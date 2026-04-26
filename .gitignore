@@ -25,3 +25,10 @@ Thumbs.db
 .pytest_cache/
 .coverage
 htmlcov/
+
+# Rust build artifacts
+mediaforge-core/target/
+
+# Runtime/generated media artifacts
+mediaforge-core-jobs.json
+rust_core_*.mp4

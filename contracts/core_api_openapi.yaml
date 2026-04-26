@@ -1,0 +1,244 @@
+openapi: 3.1.0
+info:
+  title: MediaForge Core API
+  version: 0.1.0
+  description: >-
+    Rust Main Cell frontend contract for queue control, job introspection,
+    and event-driven UI updates.
+servers:
+  - url: http://127.0.0.1:17890
+paths:
+  /v1/health:
+    get:
+      summary: Core health check
+      responses:
+        '200':
+          description: Core status
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthReply'
+  /v1/hardware:
+    get:
+      summary: Runtime hardware capability snapshot
+      responses:
+        '200':
+          description: Hardware capabilities
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HardwareSnapshot'
+  /v1/jobs:
+    post:
+      summary: Submit a pipeline job
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateJobRequest'
+      responses:
+        '202':
+          description: Job accepted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CreateJobReply'
+    get:
+      summary: List jobs
+      parameters:
+        - in: query
+          name: state
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Job list
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/JobSummary'
+  /v1/jobs/{job_id}:
+    get:
+      summary: Get one job
+      parameters:
+        - in: path
+          name: job_id
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Job detail
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JobDetail'
+  /v1/jobs/{job_id}/cancel:
+    post:
+      summary: Cancel a job
+      parameters:
+        - in: path
+          name: job_id
+          required: true
+          schema:
+            type: string
+      responses:
+        '202':
+          description: Cancellation accepted
+  /v1/pipelines/validate:
+    post:
+      summary: Validate a pipeline graph before enqueue
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PipelineGraph'
+      responses:
+        '200':
+          description: Validation result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ValidationReply'
+components:
+  schemas:
+    HealthReply:
+      type: object
+      required: [status, version]
+      properties:
+        status:
+          type: string
+          enum: [ok, degraded]
+        version:
+          type: string
+    HardwareSnapshot:
+      type: object
+      required: [cpu_threads, gpus, ffmpeg]
+      properties:
+        cpu_threads:
+          type: integer
+        gpus:
+          type: array
+          items:
+            $ref: '#/components/schemas/GpuInfo'
+        ffmpeg:
+          $ref: '#/components/schemas/FfmpegCapability'
+    GpuInfo:
+      type: object
+      properties:
+        name:
+          type: string
+        vendor:
+          type: string
+        vram_mb:
+          type: integer
+        encoder_caps:
+          type: array
+          items:
+            type: string
+    FfmpegCapability:
+      type: object
+      properties:
+        encoders:
+          type: array
+          items:
+            type: string
+        hwaccels:
+          type: array
+          items:
+            type: string
+    CreateJobRequest:
+      type: object
+      required: [pipeline]
+      properties:
+        priority:
+          type: string
+          enum: [interactive, batch, daemon]
+        pipeline:
+          $ref: '#/components/schemas/PipelineGraph'
+    CreateJobReply:
+      type: object
+      required: [job_id, state]
+      properties:
+        job_id:
+          type: string
+        state:
+          type: string
+    PipelineGraph:
+      type: object
+      required: [nodes, edges]
+      properties:
+        nodes:
+          type: array
+          items:
+            $ref: '#/components/schemas/PipelineNode'
+        edges:
+          type: array
+          items:
+            $ref: '#/components/schemas/PipelineEdge'
+    PipelineNode:
+      type: object
+      required: [id, kind]
+      properties:
+        id:
+          type: string
+        kind:
+          type: string
+          enum: [ffmpeg, ai_worker, handbrake]
+        config:
+          type: object
+          additionalProperties: true
+    PipelineEdge:
+      type: object
+      required: [from, to]
+      properties:
+        from:
+          type: string
+        to:
+          type: string
+    ValidationReply:
+      type: object
+      required: [valid, errors]
+      properties:
+        valid:
+          type: boolean
+        errors:
+          type: array
+          items:
+            type: string
+    JobSummary:
+      type: object
+      required: [job_id, state, created_at]
+      properties:
+        job_id:
+          type: string
+        state:
+          type: string
+        created_at:
+          type: string
+    JobDetail:
+      allOf:
+        - $ref: '#/components/schemas/JobSummary'
+        - type: object
+          properties:
+            progress_percent:
+              type: integer
+            stages:
+              type: array
+              items:
+                $ref: '#/components/schemas/StageStatus'
+    StageStatus:
+      type: object
+      properties:
+        stage_id:
+          type: string
+        state:
+          type: string
+        message:
+          type: string
+        progress_percent:
+          type: integer

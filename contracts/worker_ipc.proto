@@ -1,0 +1,80 @@
+syntax = "proto3";
+
+package mediaforge.worker.v1;
+
+service WorkerService {
+  rpc Health(HealthRequest) returns (HealthReply);
+  rpc Warmup(WarmupRequest) returns (WarmupReply);
+  rpc ExecuteTask(ExecuteTaskRequest) returns (ExecuteTaskReply);
+  rpc CancelTask(CancelTaskRequest) returns (CancelTaskReply);
+  rpc StreamProgress(StreamProgressRequest) returns (stream ProgressEvent);
+}
+
+message HealthRequest {}
+
+message HealthReply {
+  string status = 1;
+  string worker_version = 2;
+  repeated string capabilities = 3;
+}
+
+message WarmupRequest {
+  repeated string models = 1;
+}
+
+message WarmupReply {
+  bool ok = 1;
+  string message = 2;
+}
+
+message ExecuteTaskRequest {
+  string task_id = 1;
+  WorkerTaskType task_type = 2;
+  map<string, string> params = 3;
+  repeated string input_paths = 4;
+  string output_path = 5;
+  uint32 timeout_seconds = 6;
+}
+
+message ExecuteTaskReply {
+  bool accepted = 1;
+  string run_id = 2;
+  string message = 3;
+}
+
+message CancelTaskRequest {
+  string run_id = 1;
+}
+
+message CancelTaskReply {
+  bool cancelled = 1;
+}
+
+message StreamProgressRequest {
+  string run_id = 1;
+}
+
+message ProgressEvent {
+  string run_id = 1;
+  string task_id = 2;
+  WorkerRunState state = 3;
+  uint32 progress_percent = 4;
+  string message = 5;
+  string stderr_tail = 6;
+}
+
+enum WorkerTaskType {
+  WORKER_TASK_TYPE_UNSPECIFIED = 0;
+  WORKER_TASK_TYPE_RIFE_INTERPOLATE = 1;
+  WORKER_TASK_TYPE_ESRGAN_UPSCALE = 2;
+  WORKER_TASK_TYPE_LLM_PROMPT = 3;
+}
+
+enum WorkerRunState {
+  WORKER_RUN_STATE_UNSPECIFIED = 0;
+  WORKER_RUN_STATE_QUEUED = 1;
+  WORKER_RUN_STATE_RUNNING = 2;
+  WORKER_RUN_STATE_DONE = 3;
+  WORKER_RUN_STATE_FAILED = 4;
+  WORKER_RUN_STATE_CANCELLED = 5;
+}
