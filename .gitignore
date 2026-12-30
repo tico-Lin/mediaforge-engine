@@ -32,3 +32,10 @@ mediaforge-core/target/
 # Runtime/generated media artifacts
 mediaforge-core-jobs.json
 rust_core_*.mp4
+
+# Secrets & credentials
+.env
+.env.*
+*.key
+*.pem
+credentials*.json
